@@ -1,23 +1,32 @@
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from fastapi.testclient import TestClient
 
-from main import app
+from app.main import app
 
 
 @pytest.fixture
 def database_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "tasks.db"
-    monkeypatch.setattr("main.DATABASE_PATH", path)
+    monkeypatch.setattr("app.database.DATABASE_PATH", path)
     return path
 
 
 @pytest.fixture
-def client(database_path: Path) -> Iterator[TestClient]:
+def migrated_database(database_path: Path) -> Path:
+    config = Config("alembic.ini")
+    command.upgrade(config, "head")
+    return database_path
+
+
+@pytest.fixture
+def client(migrated_database: Path) -> Iterator[TestClient]:
     with TestClient(app) as test_client:
         yield test_client
 
@@ -206,8 +215,11 @@ def test_patch_task_updates_updated_at(
 ) -> None:
     create_response = client.post("/tasks", json={"title": "Task"})
     created_task = create_response.json()
-    updated_timestamp = datetime(2030, 1, 1, tzinfo=timezone.utc)
-    monkeypatch.setattr("main.utc_now", lambda: updated_timestamp)
+    updated_timestamp = datetime(2030, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(
+        "app.repositories.task_repository.utc_now",
+        lambda: updated_timestamp,
+    )
 
     response = client.patch(
         f"/tasks/{created_task['id']}",
@@ -307,7 +319,7 @@ def test_delete_task_returns_404_for_unknown_id(client: TestClient) -> None:
     assert response.json() == {"detail": "Task not found"}
 
 
-def test_tasks_persist_after_app_restart(database_path: Path) -> None:
+def test_tasks_persist_after_app_restart(migrated_database: Path) -> None:
     with TestClient(app) as first_client:
         create_response = first_client.post(
             "/tasks", json={"title": "Keep me after restart"}
@@ -338,6 +350,8 @@ def test_existing_tasks_receive_default_status_during_migration(
             "INSERT INTO tasks (title, description) VALUES (?, ?)",
             ("Existing task", "Keep this task"),
         )
+
+    command.upgrade(Config("alembic.ini"), "head")
 
     with TestClient(app) as test_client:
         response = test_client.get("/tasks/1")
